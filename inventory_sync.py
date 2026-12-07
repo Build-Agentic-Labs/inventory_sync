@@ -10,6 +10,7 @@ import winreg
 import pandas as pd
 from pathlib import Path
 from datetime import datetime
+from inventory_receipt import import_workbook
 from supabase import create_client, Client
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
@@ -69,7 +70,6 @@ try:
 except:
     pass
 
-TABLE_NAME = "inventory"
 ORDERS_TABLE_NAME = "orders"
 SALES_TABLE_NAME = "daily_sales"
 SALES_FILE_PATTERN = "Sales by Transaction"
@@ -329,84 +329,20 @@ def process_sales_file(file_path, store_name):
         return None
 
 
-def clean_data(df: pd.DataFrame) -> list[dict]:
-    """Clean and prepare data for Supabase insert."""
-    records = []
-    for _, row in df.iterrows():
-        gross_margin = row.get("Gross Margin", "0%")
-        if isinstance(gross_margin, str):
-            gross_margin = float(gross_margin.replace("%", "")) / 100
-        else:
-            gross_margin = float(gross_margin) if pd.notna(gross_margin) else 0
-
-        record = {
-            "product_name": str(row.get("Product Name", "")) if pd.notna(row.get("Product Name")) else None,
-            "sku": str(row.get("SKU")).strip() if pd.notna(row.get("SKU")) else None,
-            "vendor": str(row.get("Vendor", "")) if pd.notna(row.get("Vendor")) else None,
-            "brand": str(row.get("Brand", "")) if pd.notna(row.get("Brand")) else None,
-            "price": float(row.get("Price", 0)) if pd.notna(row.get("Price")) else 0,
-            "cost": float(row.get("Cost", 0)) if pd.notna(row.get("Cost")) else 0,
-            "total_stock": int(row.get("Total Stock", 0)) if pd.notna(row.get("Total Stock")) else 0,
-            "committed": int(row.get("Committed", 0)) if pd.notna(row.get("Committed")) else 0,
-            "open_stock": int(row.get("Open Stock", 0)) if pd.notna(row.get("Open Stock")) else 0,
-            "qty_on_order": int(row.get("Qty On Order", 0)) if pd.notna(row.get("Qty On Order")) else 0,
-            "gross_margin": gross_margin,
-            "total_retail": float(row.get("Total Retail", 0)) if pd.notna(row.get("Total Retail")) else 0,
-            "total_cost": float(row.get("Total Cost", 0)) if pd.notna(row.get("Total Cost")) else 0,
-        }
-        if record["sku"]:
-            records.append(record)
-    return records
-
-
-def validate_inventory_file(df):
-    """
-    Validate inventory file by checking for marker products.
-
-    Both markers should always be present:
-    - toppenish (SKU 99999) - should have qty = 1 for correct file
-    - yakima (SKU 9999) - should have qty = 0 for correct file
-
-    Returns:
-        (is_valid, error_type, message)
-        - is_valid: True if file should be synced
-        - error_type: None, "wrong_file", or "no_marker"
-        - message: Description of validation result
-    """
-    toppenish_qty = None
-    yakima_qty = None
-
-    # Look for both validation markers in the dataframe
-    for _, row in df.iterrows():
-        product_name = str(row.get("Product Name", "")).strip().lower()
-        sku = str(row.get("SKU", "")).strip()
-        qty = int(row.get("Total Stock", 0)) if pd.notna(row.get("Total Stock")) else 0
-
-        # Check for toppenish marker (SKU 99999 - 5 nines)
-        if "toppenish" in product_name and sku == "99999":
-            toppenish_qty = qty
-
-        # Check for yakima marker (SKU 9999 - 4 nines)
-        if "yakima" in product_name and sku == "9999":
-            yakima_qty = qty
-
-    # Check if both markers were found
-    if toppenish_qty is None or yakima_qty is None:
-        return False, "no_marker", "No inventory ID markers found"
-
-    # Valid: toppenish = 1, yakima = 0
-    if toppenish_qty == 1 and yakima_qty == 0:
-        return True, None, "Correct inventory file (Toppenish=1, Yakima=0)"
-
-    # Invalid: yakima has qty of 1 (wrong file)
-    if yakima_qty == 1:
-        return False, "wrong_file", f"Wrong inventory file detected (Yakima={yakima_qty}, Toppenish={toppenish_qty})"
-
-    # Any other combination is invalid
-    return False, "wrong_file", f"Invalid marker quantities (Toppenish={toppenish_qty}, Yakima={yakima_qty})"
+inventory_sync_lock = threading.Lock()
 
 
 def sync_inventory(watch_folder, file_pattern, show_notification=True):
+    # Polling, startup and the tray action can all discover the same file.
+    if not inventory_sync_lock.acquire(blocking=False):
+        return False
+    try:
+        return sync_latest_inventory(watch_folder, file_pattern, show_notification)
+    finally:
+        inventory_sync_lock.release()
+
+
+def sync_latest_inventory(watch_folder, file_pattern, show_notification=True):
     """Find latest inventory file, sync to Supabase, delete all inventory files."""
     global tray_icon
 
@@ -423,63 +359,17 @@ def sync_inventory(watch_folder, file_pattern, show_notification=True):
     try:
         time.sleep(2)
 
-        df = pd.read_excel(latest_file)
-        print(f"Read {len(df)} rows from Excel")
-
-        # Validate the inventory file
-        is_valid, error_type, validation_msg = validate_inventory_file(df)
-        print(f"Validation: {validation_msg}")
-
-        if error_type == "wrong_file":
-            # Wrong file detected - notify user and delete without syncing
-            print(f"[ERROR] {validation_msg} - NOT syncing!")
+        contents = Path(latest_file).read_bytes()
+        receipt = import_workbook(supabase, latest_file, contents)
+        print(f"Import receipt: {receipt}")
+        if receipt["rejection"]:
             if tray_icon:
-                tray_icon.notify(
-                    "Wrong inventory file! This appears to be the Yakima inventory. File deleted.",
-                    "Inventory Sync Error"
-                )
-            # Delete the wrong file(s)
-            print(f"\nDeleting wrong file(s)...")
-            delete_all_inventory_files(all_files)
-            print("Wrong file(s) deleted!")
+                tray_icon.notify(receipt["rejection"], "Inventory Sync Error")
+            rejected_dir = Path(watch_folder) / "Rejected inventory"
+            rejected_dir.mkdir(exist_ok=True)
+            destination = rejected_dir / f"{receipt['file_digest']}-{Path(latest_file).name}"
+            Path(latest_file).replace(destination)
             return False
-
-        if error_type == "no_marker":
-            # No marker found - warn user and delete without syncing
-            print(f"[WARNING] {validation_msg} - NOT syncing!")
-            if tray_icon:
-                tray_icon.notify(
-                    "Are you sure this is Toppenish inventory? Could not detect correct inventory ID. File deleted.",
-                    "Inventory Sync Warning"
-                )
-            # Delete the unverified file(s)
-            print(f"\nDeleting unverified file(s)...")
-            delete_all_inventory_files(all_files)
-            print("Unverified file(s) deleted!")
-            return False
-
-        # Filter out both validation marker products (toppenish SKU 99999 and yakima SKU 9999)
-        df_filtered = df[~(
-            ((df['Product Name'].str.lower().str.contains('toppenish', na=False)) &
-             (df['SKU'].astype(str).str.strip() == '99999')) |
-            ((df['Product Name'].str.lower().str.contains('yakima', na=False)) &
-             (df['SKU'].astype(str).str.strip() == '9999'))
-        )]
-        print(f"Filtered out validation markers, {len(df_filtered)} products remaining")
-
-        records = clean_data(df_filtered)
-        print(f"Prepared {len(records)} valid records")
-
-        if not records:
-            print("No valid records to sync")
-            return False
-
-        response = supabase.table(TABLE_NAME).upsert(
-            records,
-            on_conflict="sku"
-        ).execute()
-
-        print(f"Successfully synced {len(records)} records to Supabase!")
 
         print(f"\nCleaning up {len(all_files)} file(s)...")
         delete_all_inventory_files(all_files)
@@ -488,7 +378,7 @@ def sync_inventory(watch_folder, file_pattern, show_notification=True):
         if show_notification and tray_icon:
             store_name = config.get("store_name", "Store") if config else "Store"
             tray_icon.notify(
-                f"{store_name} inventory synced to site",
+                f"{store_name}: {receipt['applied_rows']} SKUs applied, {receipt['rejected_rows']} rows rejected",
                 "Inventory Sync"
             )
         return True
@@ -2600,6 +2490,31 @@ def do_show_orders():
     orders_window = OrdersWindow()
 
 
+def request_import_receipt():
+    global pending_action
+    pending_action = "import_receipt"
+
+
+def show_import_receipt():
+    try:
+        rows = (supabase.table("inventory_import_receipts")
+                .select("source_name,imported_at,rows_read,marker_rows,applied_rows,rejected_rows,rejection")
+                .order("imported_at", desc=True).limit(1).execute().data)
+        if not rows:
+            messagebox.showinfo("Last inventory import", "No import receipts recorded yet.", parent=main_root)
+            return
+        row = rows[0]
+        when = datetime.fromisoformat(row["imported_at"].replace("Z", "+00:00")).astimezone()
+        summary = (f"{row['source_name']}\n{when:%Y-%m-%d %I:%M %p %Z}\n\n"
+                   f"Rows read: {row['rows_read']}\nStore markers: {row['marker_rows']}\n"
+                   f"SKUs applied: {row['applied_rows']}\nRows rejected: {row['rejected_rows']}")
+        if row["rejection"]:
+            summary += f"\n\n{row['rejection']}"
+        messagebox.showinfo("Last inventory import", summary, parent=main_root)
+    except Exception as error:
+        messagebox.showerror("Last inventory import", f"Could not retrieve receipt: {error}", parent=main_root)
+
+
 def sync_now():
     """Manually trigger a sync."""
     global config
@@ -2632,6 +2547,9 @@ def check_pending_actions():
     if pending_action == "settings":
         pending_action = None
         do_show_settings()
+    elif pending_action == "import_receipt":
+        pending_action = None
+        show_import_receipt()
     elif pending_action == "orders":
         pending_action = None
         do_show_orders()
@@ -2764,6 +2682,7 @@ def run_tray(config_data):
         item(f'Inventory Sync v{APP_VERSION}', None, enabled=False),
         item('─────────────', None, enabled=False),
         item('Sync Now', lambda: sync_now()),
+        item('Last inventory import', lambda: request_import_receipt()),
         item('View Orders', lambda: request_show_orders()),
         item('Settings', lambda: request_show_settings()),
         item('─────────────', None, enabled=False),
